@@ -41,6 +41,19 @@ requires no Databricks workspace and runs in CI alongside the unit tests.
 The bundle-schema validation needs the [Databricks CLI](https://docs.databricks.com/dev-tools/cli/)
 on your `PATH`. If it is not installed those tests are skipped locally (but they are required and
 run in CI, where the CLI is always installed).
+
+For a focused check of notebook reuse, run `hatch run pytest -q tests/integration/test_state_materialization.py`.
+The tests run generated commands in two isolated DuckDB projects, one with reuse and one without,
+and compare the executed models, output schemas and rows (including duplicates). They simulate Unity
+Catalog metadata locally; use a workspace to verify metadata visibility and job timing.
+
+For a proposed skip, the test-only `run_shadow` helper snapshots a small target before and after
+running the native command once. It records the proposal separately from the outcome, counts an
+incomplete comparison as unverified and propagates build failures. The frozen-clock case pins a
+known limitation of timestamp-only reuse: a source write can leave the target missing a duplicate.
+The SQLGlot checks exercise a conservative subset of real compiled queries, not a guarantee that a
+model is safe to skip. Neither the checks nor the shadow reads run in generated jobs.
+
 ## Local installation and execution
 
 ```shell

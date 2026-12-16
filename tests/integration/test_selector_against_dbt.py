@@ -2576,8 +2576,13 @@ def _run_shipped_notebook(monkeypatch, root: Path, selectors: tuple[str, ...]) -
 
 def _execute_shipped_notebook(monkeypatch, root: Path, command: str) -> dict:
     """Executes the complete packaged notebook and returns its module globals."""
+    return _execute_notebook_parameters(monkeypatch, root, {"dbt_commands": json.dumps([command])})
+
+
+def _execute_notebook_parameters(monkeypatch, root: Path, parameters: dict[str, str]) -> dict:
+    """Run a generated notebook task with its real parameters and local project paths."""
     values = {
-        "dbt_commands": json.dumps([command]),
+        **parameters,
         "project_directory": "",
         "profiles_directory": str(root),
     }
