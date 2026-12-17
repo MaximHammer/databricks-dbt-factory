@@ -1,9 +1,10 @@
 import argparse
 import hashlib
 import os
+import re
 import shlex
 from dataclasses import asdict, dataclass
-from importlib import resources
+from importlib import import_module, resources
 from pathlib import Path
 
 from databricks_dbt_factory.__version__ import __version__
@@ -19,7 +20,7 @@ from databricks_dbt_factory.job_spec import (
     write_job_spec,
 )
 from databricks_dbt_factory.utils import read_dbt_manifest
-from databricks_dbt_factory.dbt_task import DbtTaskOptions
+from databricks_dbt_factory.dbt_task import DbtTaskOptions, ReusePlan
 from databricks_dbt_factory.task_factory import (
     ModelTaskFactory,
     SnapshotTaskFactory,
@@ -30,7 +31,6 @@ from databricks_dbt_factory.task_factory import (
     validate_extra_dbt_options,
 )
 
-_RUNNER_NOTEBOOK_FILENAME = "run_dbt_command.py"
 # The bundle's deployment folder, next to the `files/` that deploys sync; `state/` there is the bundle's own.
 _DEFAULT_STATE_ROOT = "${workspace.root_path}/dbt_factory_state"
 
@@ -56,10 +56,18 @@ class _OutputPlan:
     source: str | None
 
 
-def _prepare_runner_notebook(target_job_spec_destination: Path, project_directory: str | None) -> _RunnerArtifact:
-    """Reads the packaged runner and resolves its content-addressed bundle path without writing."""
-    source = resources.files("databricks_dbt_factory") / "notebook" / _RUNNER_NOTEBOOK_FILENAME
-    content = source.read_bytes()
+def runner_source(*, reuse: bool = False) -> bytes:
+    """Assemble a self-contained notebook with exactly one entry point."""
+    source = resources.files("databricks_dbt_factory") / "notebook"
+    entry = "state.py" if reuse else "native.py"
+    return (source / "runner.py").read_bytes() + b"\n\n" + (source / entry).read_bytes()
+
+
+def _prepare_runner_notebook(
+    target_job_spec_destination: Path, project_directory: str | None, *, reuse: bool = False
+) -> _RunnerArtifact:
+    """Resolve the content-addressed bundle path without writing."""
+    content = runner_source(reuse=reuse)
     digest = hashlib.sha256(content).hexdigest()
 
     spec_dir = target_job_spec_destination.parent
@@ -131,7 +139,47 @@ def _prepare_output_plan(args: argparse.Namespace) -> _OutputPlan:
     )
 
 
-def _create_dbt_factory(args: argparse.Namespace, output_plan: _OutputPlan, dbt_options: str) -> DbtFactory:
+def _prepare_reuse(
+    args: argparse.Namespace, output_plan: _OutputPlan, manifest: dict
+) -> tuple[dict[str, ReusePlan], _RunnerArtifact | None]:
+    """Plan only for a local, co-deployed project and factory-managed invocation."""
+    runner = output_plan.runner_artifact
+    if (
+        not runner
+        or output_plan.project_directory not in (None, ".")
+        or args.profiles_directory not in (None, ".")
+        or args.extra_dbt_command_options
+        or args.enable_dbt_deps
+    ):
+        return {}, None
+    root = runner.destination.parent
+    if (
+        Path(args.dbt_manifest_path).resolve() != root / "target/manifest.json"
+        or not (root / "target/partial_parse.msgpack").is_file()
+    ):
+        return {}, None
+    try:
+        candidates = import_module("databricks_dbt_factory.reuse").plans(root, manifest, args.target)
+    except (ImportError, AttributeError):
+        return {}, None
+    if not candidates:
+        return {}, None
+    job = template_job_key(args.input_job_spec_path, args.new_job_name)
+    if not isinstance(job, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", job):
+        return {}, None
+    target = output_plan.job_spec_destination or Path(args.target_job_spec_path).resolve()
+    artifact = _prepare_runner_notebook(target, args.project_directory, reuse=True)
+    runtime = hashlib.sha256(artifact.content).hexdigest()
+    plans = {
+        key: ReusePlan(artifact.notebook_path, f"{_DEFAULT_STATE_ROOT}/{job}", {**checks, "runtime": runtime})
+        for key, checks in candidates.items()
+    }
+    return plans, artifact
+
+
+def _create_dbt_factory(
+    args: argparse.Namespace, output_plan: _OutputPlan, dbt_options: str, reuse: dict[str, ReusePlan]
+) -> DbtFactory:
     """Builds the configured resource factories for one CLI invocation."""
     resolver = DbtDependencyResolver()
     dbt_tasks_deps = (
@@ -159,27 +207,11 @@ def _create_dbt_factory(args: argparse.Namespace, output_plan: _OutputPlan, dbt_
     }
     if args.run_tests:
         task_factories["test"] = TestTaskFactory(resolver, task_options, dbt_options)
-    state_path = None
-    if args.skip_unchanged:
-        options = {token.partition("=")[0] for token in shlex.split(args.extra_dbt_command_options)}
-        if clashing := sorted(
-            options & {"--defer", "--no-write-json", "--state", "--warn-error", "--warn-error-options"}
-        ):
-            raise ValueError(
-                f"--skip-unchanged cannot be combined with {', '.join(clashing)} in "
-                "--extra-dbt-command-options: each task records the manifest dbt writes and passes its own --state, "
-                "and after a deploy dbt's state:modified+ may select nothing, which dbt warns about."
-            )
-        state_path = f"{_DEFAULT_STATE_ROOT}/{template_job_key(args.input_job_spec_path, args.new_job_name)}"
-    return DbtFactory(task_factories, bundle_tests=args.bundle_tests, state_path=state_path)
+    return DbtFactory(task_factories, bundle_tests=args.bundle_tests, reuse=reuse)
 
 
-def _validate_artifact_destinations(
-    runner_artifact: _RunnerArtifact | None, job_spec_artifact: JobSpecArtifact
-) -> None:
+def _validate_artifact_destinations(runner_artifact: _RunnerArtifact, job_spec_artifact: JobSpecArtifact) -> None:
     """Validates that prepared artifacts are safe and address distinct destinations."""
-    if runner_artifact is None:
-        return
     if runner_artifact.destination.resolve() == job_spec_artifact.destination.resolve():
         raise ValueError(f"runner and job spec destinations must be different: {runner_artifact.destination}")
     _validate_runner_notebook(runner_artifact)
@@ -187,17 +219,20 @@ def _validate_artifact_destinations(
 
 def _prepare_generated_artifacts(
     args: argparse.Namespace,
-    factory: DbtFactory,
+    dbt_options: str,
     output_plan: _OutputPlan,
-) -> tuple[list, JobSpecArtifact | None]:
+) -> tuple[list, JobSpecArtifact | None, list[_RunnerArtifact]]:
     """Generates tasks, or one job of tasks per split tag, and prepares the job spec without publishing files."""
     manifest = read_dbt_manifest(args.dbt_manifest_path)
+    reuse, state_runner = _prepare_reuse(args, output_plan, manifest)
+    runners = [runner for runner in (output_plan.runner_artifact, state_runner) if runner is not None]
+    factory = _create_dbt_factory(args, output_plan, dbt_options, reuse)
     if args.split_by_tag:
         generated = factory.create_partitions(manifest, args.split_by_tag)
     else:
         generated = factory.create_tasks(manifest)
     if args.dry_run:
-        return generated, None
+        return generated, None, runners
 
     assert output_plan.job_spec_destination is not None
     render = render_partitioned_job_spec if args.split_by_tag else render_job_spec
@@ -207,13 +242,14 @@ def _prepare_generated_artifacts(
         args.input_job_spec_path,
         output_plan.job_spec_destination,
     )
-    _validate_artifact_destinations(output_plan.runner_artifact, job_spec_artifact)
-    return generated, job_spec_artifact
+    for runner in runners:
+        _validate_artifact_destinations(runner, job_spec_artifact)
+    return generated, job_spec_artifact, runners
 
 
-def _publish_artifacts(runner_artifact: _RunnerArtifact | None, job_spec_artifact: JobSpecArtifact) -> None:
+def _publish_artifacts(runners: list[_RunnerArtifact], job_spec_artifact: JobSpecArtifact) -> None:
     """Publishes prepared artifacts after rechecking filesystem identity aliases."""
-    if runner_artifact is not None:
+    for runner_artifact in runners:
         _publish_runner_notebook(runner_artifact)
         if job_spec_artifact.destination.exists() and runner_artifact.destination.samefile(
             job_spec_artifact.destination
@@ -232,8 +268,7 @@ def main():
 
     output_plan = _prepare_output_plan(args)
     try:
-        factory = _create_dbt_factory(args, output_plan, dbt_options)
-        generated, job_spec_artifact = _prepare_generated_artifacts(args, factory, output_plan)
+        generated, job_spec_artifact, runners = _prepare_generated_artifacts(args, dbt_options, output_plan)
     except (ValueError, FileNotFoundError) as error:
         raise SystemExit(f"error: {error}") from error
 
@@ -243,7 +278,7 @@ def main():
 
     assert job_spec_artifact is not None
     try:
-        _publish_artifacts(output_plan.runner_artifact, job_spec_artifact)
+        _publish_artifacts(runners, job_spec_artifact)
     except ValueError as error:
         raise SystemExit(f"error: {error}") from error
 
@@ -371,18 +406,6 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--skip-unchanged",
-        action="store_true",
-        help=(
-            "Skip a model, seed or snapshot task when nothing it depends on changed since its last successful build: "
-            "the Unity Catalog `last_altered` of every table it reads and of its own table, its code as "
-            "`state:modified+` sees it, and its dbt command, dbt version, dbt_project.yml and env vars. Tests always "
-            "run, and so do models that read no declared table, seeds over 1 MiB, Python models and custom "
-            "materializations. Builds are recorded under `${workspace.root_path}/dbt_factory_state/<job key>`, the "
-            "bundle's deployment folder. Requires notebook tasks."
-        ),
-    )
-    parser.add_argument(
         "--enable-dbt-deps",
         action="store_true",
         help="Run `dbt deps` before each task.",
@@ -443,9 +466,6 @@ def parse_args():
     if args.job_cluster_key and args.environment_key is not None:
         parser.error("--job-cluster-key and --environment-key are mutually exclusive")
 
-    if args.skip_unchanged:
-        _validate_skip_unchanged(parser, args)
-
     input_spec, target_spec = Path(args.input_job_spec_path), Path(args.target_job_spec_path)
     in_place = input_spec.exists() and target_spec.exists() and input_spec.samefile(target_spec)
     if args.split_by_tag and not args.dry_run and in_place:
@@ -470,13 +490,6 @@ def parse_args():
             )
 
     return args
-
-
-def _validate_skip_unchanged(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.task_type != "notebook":
-        parser.error("--skip-unchanged requires --task-type notebook; the notebook runner runs the checks.")
-    if args.split_by_tag:
-        parser.error("--skip-unchanged cannot be combined with --split-by-tag.")
 
 
 if __name__ == "__main__":

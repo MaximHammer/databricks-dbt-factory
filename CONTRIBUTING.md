@@ -42,17 +42,21 @@ The bundle-schema validation needs the [Databricks CLI](https://docs.databricks.
 on your `PATH`. If it is not installed those tests are skipped locally (but they are required and
 run in CI, where the CLI is always installed).
 
-For a focused check of notebook reuse, run `hatch run pytest -q tests/integration/test_state_materialization.py`.
-The tests run generated commands in two isolated DuckDB projects, one with reuse and one without,
-and compare the executed models, output schemas and rows (including duplicates). They simulate Unity
-Catalog metadata locally; use a workspace to verify metadata visibility and job timing.
+For a focused check of [table reuse](README.md#reusing-unchanged-tables), run:
 
-For a proposed skip, the test-only `run_shadow` helper snapshots a small target before and after
-running the native command once. It records the proposal separately from the outcome, counts an
-incomplete comparison as unverified and propagates build failures. The frozen-clock case pins a
-known limitation of timestamp-only reuse: a source write can leave the target missing a duplicate.
-The SQLGlot checks exercise a conservative subset of real compiled queries, not a guarantee that a
-model is safe to skip. Neither the checks nor the shadow reads run in generated jobs.
+```shell
+hatch run pytest -q tests/integration/test_model_reuse.py tests/integration/test_state_materialization.py
+```
+
+These tests generate the actual notebooks, replay selectors through `dbt ls` and exercise `dbt show`
+with the Databricks adapter against a stubbed warehouse. Independent DuckDB projects compare normal
+builds and reuse, including schemas, duplicate rows, failed tests and retries. The tests simulate
+Delta history, statement IDs and Unity Catalog metadata. The test-only `run_shadow` helper compares
+a target before and after an ordinary build; generated jobs do not perform these data scans.
+
+In a scratch workspace, also check a cold build, unchanged rerun, source correction and replacement
+by another writer. Confirm the saved writer matches the actual Delta commit, tests still run on a
+hit, and invalidated models rebuild. Measure job time with both unchanged and changed inputs.
 
 ## Local installation and execution
 
@@ -134,11 +138,11 @@ databricks_dbt_factory \
   --target dev
 ```
 
-For **notebook task type**, also pass `--task-type notebook`. The factory writes an immutable
-`run_dbt_command_<sha256>.py` runner next to the generated job spec automatically; `databricks
-bundle deploy` syncs that workspace-local bundle file in Step 3. Use `--source WORKSPACE` for this
+For **notebook task type**, also pass `--task-type notebook`. The factory writes immutable
+`run_dbt_command_<sha256>.py` runners next to the generated job spec or at the relative project
+root; `databricks bundle deploy` syncs those files in Step 3. Use `--source WORKSPACE` for this
 auto-copy mode. Also pass `--project-directory` / `--profiles-directory` pointing at the uploaded
-dbt project; see the [Task types](../README.md#task-types) section in the README for full examples.
+dbt project; see the [Task types](README.md#task-types) section in the README for full examples.
 
 ### 2. Wrap the generated spec in a DAB
 

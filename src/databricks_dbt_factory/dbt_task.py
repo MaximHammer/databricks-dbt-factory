@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import dataclass, field
 from enum import Enum
@@ -92,6 +93,22 @@ class DbtTaskOptions:
 
 
 @dataclass(frozen=True)
+class ReusePlan:
+    """Immutable notebook selection and the evidence it must verify before reusing one output."""
+
+    notebook_path: str
+    state_path: str
+    checks: dict
+
+    def parameters(self, commands: str, options: DbtTaskOptions) -> dict[str, str]:
+        invocation = json.dumps(
+            [commands, options.project_directory or "", options.profiles_directory or "", self.checks], sort_keys=True
+        )
+        plan = {**self.checks, "invocation": hashlib.sha256(invocation.encode()).hexdigest()}
+        return {"dbt_factory_plan": json.dumps(plan, sort_keys=True), "dbt_factory_state": self.state_path}
+
+
+@dataclass(frozen=True)
 class DbtTask:
     """Represents a dbt task in the Databricks job definition."""
 
@@ -99,9 +116,7 @@ class DbtTask:
     commands: list[str]
     options: DbtTaskOptions
     depends_on: list[str] | None = None
-    state_path: str | None = None
-    state_upstream: list[list[str]] | None = None
-    state_relation: list[str] | None = None
+    reuse: ReusePlan | None = None
 
     def to_dict(self) -> dict:
         """Converts the Task to a dictionary suitable for the job definition."""
@@ -121,8 +136,6 @@ class DbtTask:
         return spec
 
     def _to_dbt_dict(self) -> dict[str, Any]:
-        if self.state_path:
-            raise ValueError(f"Task {self.task_key!r} skips its build when unchanged, which needs the notebook runner.")
         spec = self._base_spec()
         dbt_task: dict[str, Any] = {"commands": self.commands}
 
@@ -156,15 +169,13 @@ class DbtTask:
             base_parameters["project_directory"] = self.options.project_directory
         if self.options.profiles_directory:
             base_parameters["profiles_directory"] = self.options.profiles_directory
-        if self.state_path:
-            if not self.state_relation:
-                raise ValueError(
-                    f"Task {self.task_key!r} skips its build when unchanged, which needs its own relation."
-                )
-            base_parameters["state_path"] = self.state_path
-            base_parameters["state_key"] = self.task_key
-            base_parameters["state_upstream"] = json.dumps(self.state_upstream or [])
-            base_parameters["state_relation"] = json.dumps(self.state_relation)
+        notebook_path = self.options.notebook_path
+        if self.reuse:
+            proposed = base_parameters | self.reuse.parameters(serialized_commands, self.options)
+            encoded = json.dumps(proposed, ensure_ascii=False, separators=(",", ":")).encode()
+            if len(encoded) <= _MAX_NOTEBOOK_BASE_PARAMETERS_BYTES:
+                base_parameters = proposed
+                notebook_path = self.reuse.notebook_path
 
         serialized_size = len(json.dumps(base_parameters, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         if serialized_size > _MAX_NOTEBOOK_BASE_PARAMETERS_BYTES:
@@ -176,7 +187,7 @@ class DbtTask:
             )
 
         notebook_task: dict[str, Any] = {
-            "notebook_path": self.options.notebook_path,
+            "notebook_path": notebook_path,
             "base_parameters": base_parameters,
         }
         if self.options.source:
