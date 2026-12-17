@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import cast
 
-from databricks_dbt_factory.dbt_task import DbtTask
+from databricks_dbt_factory.dbt_task import DbtTask, ReusePlan
 from databricks_dbt_factory.job_partition import JobPartition, TaskPlacement, partition_tasks
 from databricks_dbt_factory.task_factory import TaskFactory, TestTaskFactory
 from databricks_dbt_factory.utils import DYNAMIC_VALUE_REFERENCE, MAX_JOB_TASKS, build_task_key_maps
@@ -79,6 +79,7 @@ class DbtFactory:
         self,
         task_factories: dict[str, TaskFactory],
         bundle_tests: bool = False,
+        reuse: dict[str, ReusePlan] | None = None,
     ):
         """
         Initializes the dbt factory.
@@ -91,9 +92,11 @@ class DbtFactory:
                 resource and rewire downstream models/seeds/snapshots to depend on the upstream's
                 bundled test task so failing tests halt the DAG. When False, emit one task per
                 dbt test node.
+            reuse: Verified deployment plans keyed by model unique ID, for factory-managed notebooks.
         """
         self.task_factories = task_factories
         self.bundle_tests = bundle_tests
+        self.reuse = reuse or {}
 
     def create_tasks(self, dbt_manifest: dict) -> list[dict]:
         """
@@ -1106,6 +1109,8 @@ class DbtFactory:
                     dependency_task_keys,
                 )
 
+            if resource_type == "model" and node_full_name in self.reuse and len(task.commands) == 1:
+                task = replace(task, reuse=self.reuse[node_full_name])
             if resource_type in self._GATEABLE_TYPES and not bundle:
                 task = self._gate_task(task, node_full_name, gating)
             tasks.append(task)

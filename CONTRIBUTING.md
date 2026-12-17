@@ -41,6 +41,23 @@ requires no Databricks workspace and runs in CI alongside the unit tests.
 The bundle-schema validation needs the [Databricks CLI](https://docs.databricks.com/dev-tools/cli/)
 on your `PATH`. If it is not installed those tests are skipped locally (but they are required and
 run in CI, where the CLI is always installed).
+
+For a focused check of [table reuse](README.md#reusing-unchanged-tables), run:
+
+```shell
+hatch run pytest -q tests/integration/test_model_reuse.py tests/integration/test_state_materialization.py
+```
+
+These tests generate the actual notebooks, replay selectors through `dbt ls` and exercise `dbt show`
+with the Databricks adapter against a stubbed warehouse. Independent DuckDB projects compare normal
+builds and reuse, including schemas, duplicate rows, failed tests and retries. The tests simulate
+Delta history, statement IDs and Unity Catalog metadata. The test-only `run_shadow` helper compares
+a target before and after an ordinary build; generated jobs do not perform these data scans.
+
+In a scratch workspace, also check a cold build, unchanged rerun, source correction and replacement
+by another writer. Confirm the saved writer matches the actual Delta commit, tests still run on a
+hit, and invalidated models rebuild. Measure job time with both unchanged and changed inputs.
+
 ## Local installation and execution
 
 ```shell
@@ -121,11 +138,11 @@ databricks_dbt_factory \
   --target dev
 ```
 
-For **notebook task type**, also pass `--task-type notebook`. The factory writes an immutable
-`run_dbt_command_<sha256>.py` runner next to the generated job spec automatically; `databricks
-bundle deploy` syncs that workspace-local bundle file in Step 3. Use `--source WORKSPACE` for this
+For **notebook task type**, also pass `--task-type notebook`. The factory writes immutable
+`run_dbt_command_<sha256>.py` runners next to the generated job spec or at the relative project
+root; `databricks bundle deploy` syncs those files in Step 3. Use `--source WORKSPACE` for this
 auto-copy mode. Also pass `--project-directory` / `--profiles-directory` pointing at the uploaded
-dbt project; see the [Task types](../README.md#task-types) section in the README for full examples.
+dbt project; see the [Task types](README.md#task-types) section in the README for full examples.
 
 ### 2. Wrap the generated spec in a DAB
 

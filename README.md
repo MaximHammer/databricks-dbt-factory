@@ -18,6 +18,7 @@ It reads your dbt manifest and generates a new job specification — a Declarati
 - [How it works](#how-it-works)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Reusing unchanged tables](#reusing-unchanged-tables)
 - [Handling dbt tests](#handling-dbt-tests)
 - [Task types](#task-types)
 - [End-to-end example](#end-to-end-example)
@@ -280,25 +281,22 @@ databricks_dbt_factory  \
   --target dev
 ```
 
-The packaged runner is copied into the bundle as
-`run_dbt_command_<64-lowercase-hex-SHA-256>.py`, where the suffix is the full SHA-256 of its
-contents. Every generated task references that immutable relative path, and `databricks bundle
-deploy` uploads it with the job. An unchanged runner reuses the same name; changed contents get a new
-name without overwriting a runner referenced by an existing deployment.
+The factory copies the ordinary runner into the bundle and adds a second runner when it plans
+[table reuse](#reusing-unchanged-tables). Each notebook is named
+`run_dbt_command_<64-lowercase-hex-SHA-256>.py` after the SHA-256 of its contents. Tasks reference
+their runner by relative path, and `databricks bundle deploy` uploads the notebooks with the job.
+Changed contents get a new name without overwriting a runner used by another deployment.
 
 Databricks bundle guidance uses `WORKSPACE` for notebooks deployed from the local bundle tree, so
 auto-copy mode uses `--source WORKSPACE`. For a caller-managed notebook, use `GIT` only when
 `--notebook-path` identifies a notebook inside the job's configured remote Git source. Pass
 `--notebook-path <path>` to manage the runner yourself.
 
-Both artifacts are normally prepared and validated before publication. The content-addressed runner is
-atomically published or reused first. The factory then rechecks filesystem aliases between its
-destination and the spec destination before atomically committing the job spec. This ordering prevents
-a published spec from
-referencing a runner that was not published first. Write failures leave the previous spec
-unchanged and remove temporary files; a spec failure can leave a valid unreferenced runner for reuse.
-The two replacements are not a cross-file transaction and are not guaranteed durable across a process
-crash, operating-system crash, or power loss.
+The factory prepares and validates all artifacts before publication. It atomically publishes or
+reuses each runner and rechecks filesystem aliases before atomically committing the job spec last.
+Write failures leave the previous spec unchanged and remove temporary files; a spec failure can
+leave a valid unreferenced runner for reuse. The replacements are not a cross-file transaction and
+are not guaranteed durable across a process crash, operating-system crash, or power loss.
 
 Generation assumes the output directory and its ancestors are trusted. It does not defend against an
 untrusted concurrent process replacing directory entries or retargeting ancestor paths during publication.
@@ -440,6 +438,56 @@ databricks_dbt_factory ... --split-by-tag 'domain:*'
 - Repairing a failed orchestrator run re-runs the failed tasks inside the failed job; Databricks does not allow
   repairing that job's own run. To rebuild its models as well, for example after fixing source data, run the
   orchestrator again, optionally only for the affected jobs (`run_now` with `only`).
+
+## Reusing unchanged tables
+
+The factory can avoid rewriting an existing Delta table **in the same target**. It does not skip
+the Lakeflow task, change the dependency graph, or skip dbt tests. No factory flag is needed.
+
+For example, consider `raw.orders → daily_sales → sales_report`, with a `not_null` test on
+`daily_sales`. The first run builds both models. On an unchanged run, each eligible model can
+validate and reuse its table. The test still runs between them and a failure still blocks
+`sales_report`. A correction to yesterday's orders changes the Delta commit even if the catalog
+timestamp stays the same. `daily_sales` rebuilds, and its new commit makes `sales_report` rebuild.
+If `sales_report` computes `current_timestamp()`, it always runs normally; that does not prevent
+reuse of `daily_sales`.
+
+**Which tasks qualify?** Look for `dbt_factory_plan` and `dbt_factory_state` in a generated
+notebook task's `base_parameters`. Other tasks use the ordinary runner without metadata probes.
+
+- Generate the job with the factory-managed workspace notebooks and a matching local project.
+  The runner, `dbt_project.yml` and `profiles.yml` must share the project root. Use
+  `--profiles-directory .` or omit it. Generate `target/manifest.json` and
+  `target/partial_parse.msgpack` together and [deploy the msgpack](#faster-parsing-on-large-projects-pre-built-msgpack).
+- The planner needs dbt Core 1.12.x, `dbt-databricks`, SQLGlot, Jinja and msgpack in the generation
+  environment. Without them the factory still generates ordinary jobs. The deployed dbt Core,
+  adapter and `dbt-adapters` versions must match. Use a static SQL warehouse path, catalog and
+  schema with the notebook's `DBT_ACCESS_TOKEN` and a matching host or `DBT_HOST`.
+- Only single-command SQL `table` models with supported settings and a limited set of SQL
+  expressions qualify. Reads must resolve to declared physical inputs through literal `ref()`
+  or `source()` calls. Hooks, dynamic SQL, views, incremental models, seeds and snapshots run
+  normally. Project-wide hooks, extra dbt command options, `--enable-dbt-deps`, custom notebooks
+  and `--task-type dbt` disable reuse.
+
+**How the runner decides.** It checks the deployed files and invocation and reads the latest
+Delta commits on the configured warehouse. It requires managed Unity Catalog Delta tables, no
+reported row filters or column masks, and identifiable statement IDs. A successful `dbt run` for
+the expected model and compiled SQL can save a per-model record under
+`${workspace.root_path}/dbt_factory_state/<job key>`. The record binds the deployment, workspace,
+principal, input versions and writers to the statement ID returned by the model's own write.
+Catalog timestamps can invalidate a match but cannot establish one.
+
+When the inputs match and that statement is still the latest output writer, the runner executes
+`dbt show` with the model's selector, `--indirect-selection empty` and `--limit 0`. It checks the
+model, relation and compiled SQL, then confirms the metadata and record again. Only a complete
+match avoids `dbt run`. A missing record, a changed table, unavailable history, a timeout or failed
+validation falls back to the normal build. A build error fails the task. Failure to save a record
+does not fail a successful build. Delete the job's records to force a fresh baseline.
+
+**Scope.** Reuse preserves the existing table, including duplicate rows, rather than producing
+a new write. It does not exercise write permissions, refresh a physical write timestamp, or lock
+out concurrent writers. If consumers require a new write on every run, use the ordinary runner.
+The validation queries also cost time; avoiding small rewrites need not make a job faster.
 
 ## Handling dbt tests
 
@@ -621,7 +669,7 @@ or environment variables. If you need either of these, use the `notebook` task t
 ### `notebook` (default)
 
 Generates `notebook_task` entries that wrap dbt execution via the `dbtRunner` Python API.
-Each task calls the shared content-addressed
+Each task calls a content-addressed
 `run_dbt_command_<64-lowercase-hex-SHA-256>.py` notebook with parameterized dbt commands.
 
 **Advantages over native dbt_task:**
@@ -650,20 +698,20 @@ project `target/`.
 | File | Stage | Role |
 |---|---|---|
 | `target/manifest.json` | Job generation (local) | **Read** by the factory (`--dbt-manifest-path`) to build the task DAG. Never used at runtime. |
-| `target/partial_parse.msgpack` | Task runtime | **Read** by every task and injected into `dbtRunner` to skip parsing. **The only file you sync to the workspace**; tasks never rewrite it. |
+| `target/partial_parse.msgpack` | Job generation and task runtime | Checked against the manifest for [table reuse](#reusing-unchanged-tables), then injected into `dbtRunner` to skip parsing. The only file from `target/` to sync; tasks never rewrite it. |
 | per-task local `target/` | Task runtime | **Written** by dbt (compiled SQL, etc.) to a private local dir, off the shared project `target/`. |
 
 Build the manifest and msgpack with the **exact same `dbt-databricks` version and parse context your
 tasks run**. If target, profile, vars, or environment can change the graph, build and deploy a separate
 pair for each context.
 Optionally add `--extra-dbt-command-options "--no-write-json --no-populate-cache"` to also skip JSON
-artifact writes and the warehouse relation-cache scan.
+artifact writes and the warehouse relation-cache scan. Extra dbt options disable table reuse.
 
 > **Note:** In this mode a task's run artifacts (`run_results.json`, compiled SQL, etc.) are written to
 > a private local dir and are **not** synced back to the shared workspace `target/`. The local dir is
 > deleted when the task ends, so don't rely on inspecting workspace `target/` artifacts after a run. If
 > a task fails, the failure detail is still surfaced in the task log. Leave the msgpack absent to fall
-> back to the default behavior (parse per task, artifacts in the shared `target/`).
+> back to parsing per task. The runner still isolates each task's artifacts.
 
 
 ## End-to-end example

@@ -28,6 +28,7 @@ import random
 import re
 import runpy
 import shlex
+import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ from dbt.contracts.graph.manifest import Manifest
 from dbt.parser.manifest import extended_mashumaro_encoder, extended_mashumuro_decoder
 
 from databricks_dbt_factory.dbt_factory import DbtFactory
+from databricks_dbt_factory.main import runner_source
 from databricks_dbt_factory.utils import build_task_key_maps
 from tests.conftest import create_dbt_factory
 from tests.integration.dbt_helpers import PROFILES
@@ -2515,11 +2517,10 @@ class _NotebookWidgets:
     """The widget surface used by the packaged runner."""
 
     def __init__(self, values: dict[str, str]):
-        self._values = values
+        self._values = dict(values)
 
-    @staticmethod
-    def text(_name: str, _default: str) -> None:
-        return None
+    def text(self, name: str, default: str) -> None:
+        self._values.setdefault(name, default)
 
     def get(self, name: str) -> str:
         return self._values[name]
@@ -2576,15 +2577,19 @@ def _run_shipped_notebook(monkeypatch, root: Path, selectors: tuple[str, ...]) -
 
 def _execute_shipped_notebook(monkeypatch, root: Path, command: str) -> dict:
     """Executes the complete packaged notebook and returns its module globals."""
+    return _execute_notebook_parameters(monkeypatch, root, {"dbt_commands": json.dumps([command])})
+
+
+def _execute_notebook_parameters(monkeypatch, root: Path, parameters: dict[str, str]) -> dict:
+    """Run a generated notebook task with its real parameters and local project paths."""
     values = {
-        "dbt_commands": json.dumps([command]),
+        **parameters,
         "project_directory": "",
         "profiles_directory": str(root),
     }
-    runner_path = (
-        Path(__file__).resolve().parents[2] / "src" / "databricks_dbt_factory" / "notebook" / "run_dbt_command.py"
-    )
-    with monkeypatch.context() as execution:
+    with monkeypatch.context() as execution, tempfile.TemporaryDirectory() as folder:
+        runner_path = Path(folder) / "run_dbt_command.py"
+        runner_path.write_bytes(runner_source())
         execution.chdir(root)
         # The runner imports `WorkspaceClient` at module top and constructs it at run time; patch the
         # source module so the fresh `runpy` import binds the stub instead of the real SDK client.
@@ -2851,3 +2856,9 @@ def test_random_gating_layouts_never_emit_a_cycle(tmp_path, seed):
 
     for bundle_tests in (False, True):
         _assert_acyclic(manifest, bundle_tests)
+
+
+def assert_preview_selects_model(root: Path, command: list[str], model: str) -> None:
+    """Replay the runner's actual preview, without a resource filter that could conceal indirect tests."""
+    mode = command[command.index("--indirect-selection") + 1] if "--indirect-selection" in command else None
+    assert _selected_unique_ids(root, _command_selectors(command), None, mode) == (model,)
